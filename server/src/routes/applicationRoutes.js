@@ -2,6 +2,7 @@ import express from "express";
 import { Application } from "../models/Application.js";
 import { JobOpening } from "../models/JobOpening.js";
 import { TimelineEvent } from "../models/TimelineEvent.js";
+import { User } from "../models/User.js";
 import { APPLICATION_SOURCES, ROLES } from "../constants/pipeline.js";
 import {
   requireAuth,
@@ -44,6 +45,120 @@ router.get("/opening/:openingId", requireAuth, async (req, res, next) => {
     next(err);
   }
 });
+
+// Unified list of every application the logged-in interviewer is on the panel for
+router.get("/my-panel", requireAuth, async (req, res, next) => {
+  try {
+    const filter =
+      req.user.role === ROLES.INTERVIEWER
+        ? { assignedInterviewers: req.user._id }
+        : { "assignedInterviewers.0": { $exists: true } };
+
+    const applications = await Application.find(filter)
+      .populate("openingId", "title department status isArchived")
+      .populate("assignedInterviewers", "name email role")
+      .sort({ updatedAt: -1 })
+      .lean();
+
+    res.json({ applications });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Replace/set interview panel on an application (recruiter only; validates role === "interviewer")
+router.put("/:id/panel", requireAuth, requireRecruiter, async (req, res, next) => {
+  try {
+    const application = await Application.findById(req.params.id);
+    if (!application) {
+      return res.status(404).json({ error: "Application not found." });
+    }
+
+    const rawIds = Array.isArray(req.body.interviewerIds)
+      ? req.body.interviewerIds
+      : null;
+
+    if (!rawIds) {
+      return res.status(400).json({
+        error: "interviewerIds must be an array of user IDs.",
+      });
+    }
+
+    // Deduplicate IDs
+    const uniqueIds = [...new Set(rawIds.map((id) => String(id).trim()).filter(Boolean))];
+
+    if (uniqueIds.length > 0) {
+      const users = await User.find({ _id: { $in: uniqueIds } })
+        .select("_id name email role")
+        .lean();
+
+      if (users.length !== uniqueIds.length) {
+        return res.status(400).json({
+          error: "One or more selected user IDs do not exist.",
+        });
+      }
+
+      const nonInterviewers = users.filter((u) => u.role !== ROLES.INTERVIEWER);
+      if (nonInterviewers.length > 0) {
+        return res.status(400).json({
+          error: `Only users with the 'interviewer' role can be assigned to a panel. Invalid user(s): ${nonInterviewers
+            .map((u) => u.email)
+            .join(", ")}`,
+        });
+      }
+    }
+
+    application.assignedInterviewers = uniqueIds;
+    await application.save();
+
+    const populated = await Application.findById(application._id)
+      .populate("openingId", "title department status isArchived")
+      .populate("assignedInterviewers", "name email role")
+      .lean();
+
+    res.json({ application: populated });
+  } catch (err) {
+    if (err.name === "CastError") {
+      return res.status(400).json({ error: "Invalid application or user ID format." });
+    }
+    next(err);
+  }
+});
+
+// Leave interview feedback on an assigned application (appends immutable timeline event)
+router.post(
+  "/:id/feedback",
+  requireAuth,
+  requireApplicationAccess,
+  async (req, res, next) => {
+    try {
+      const comment = (req.body.comment || "").trim();
+      if (!comment) {
+        return res.status(400).json({
+          error: "Feedback comment cannot be empty.",
+        });
+      }
+
+      const event = await recordTimelineEvent({
+        applicationId: req.application._id,
+        type: "INTERVIEWER_FEEDBACK",
+        fromStage: null,
+        toStage: null,
+        actorId: req.user._id,
+        comment,
+        createdAt: new Date(),
+      });
+
+      const populatedEvent = await TimelineEvent.findById(event._id)
+        .populate("actorId", "name email role")
+        .lean();
+
+      res.status(201).json({ event: populatedEvent });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 // Get single application (enforces recruiter vs assigned interviewer access)
 router.get(

@@ -1,12 +1,12 @@
 import express from "express";
 import { JobOpening } from "../models/JobOpening.js";
 import { Application } from "../models/Application.js";
-import { OPENING_STATUSES } from "../constants/pipeline.js";
+import { OPENING_STATUSES, ROLES } from "../constants/pipeline.js";
 import { requireAuth, requireRecruiter } from "../middleware/auth.js";
 
 const router = express.Router();
 
-// List job openings (excludes archived unless ?includeArchived=true)
+// List job openings (excludes archived unless ?includeArchived=true; scoped for interviewers)
 router.get("/", requireAuth, async (req, res, next) => {
   try {
     const includeArchived = req.query.includeArchived === "true";
@@ -16,13 +16,26 @@ router.get("/", requireAuth, async (req, res, next) => {
       filter.status = req.query.status;
     }
 
+    if (req.user.role === ROLES.INTERVIEWER) {
+      const assignedOpeningIds = await Application.distinct("openingId", {
+        assignedInterviewers: req.user._id,
+      });
+      filter._id = { $in: assignedOpeningIds };
+    }
+
     const openings = await JobOpening.find(filter)
       .sort({ isArchived: 1, createdAt: -1 })
       .lean();
 
     const openingIds = openings.map((o) => o._id);
+    const appMatch = { openingId: { $in: openingIds } };
+
+    if (req.user.role === ROLES.INTERVIEWER) {
+      appMatch.assignedInterviewers = req.user._id;
+    }
+
     const counts = await Application.aggregate([
-      { $match: { openingId: { $in: openingIds } } },
+      { $match: appMatch },
       { $group: { _id: "$openingId", count: { $sum: 1 } } },
     ]);
 
