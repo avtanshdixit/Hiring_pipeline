@@ -1,9 +1,10 @@
 import express from "express";
+import mongoose from "mongoose";
 import { Application } from "../models/Application.js";
 import { JobOpening } from "../models/JobOpening.js";
 import { TimelineEvent } from "../models/TimelineEvent.js";
 import { User } from "../models/User.js";
-import { APPLICATION_SOURCES, ROLES } from "../constants/pipeline.js";
+import { APPLICATION_SOURCES, ROLES, ALL_STAGES,PIPELINE_STAGES } from "../constants/pipeline.js";
 import {
   requireAuth,
   requireRecruiter,
@@ -42,6 +43,146 @@ router.get("/opening/:openingId", requireAuth, async (req, res, next) => {
     if (err.name === "CastError") {
       return res.status(400).json({ error: "Invalid opening ID." });
     }
+    next(err);
+  }
+});
+
+// Server-side search, filter, sort, and pagination across all visible applications (Goal 6)
+router.get("/", requireAuth, async (req, res, next) => {
+  try {
+    const {
+      search = "",
+      openingId = "",
+      stage = "",
+      source = "",
+      sortBy = "appliedDate",
+      sortDir = "desc",
+      includeArchived = "false",
+    } = req.query;
+
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 10));
+    const skip = (page - 1) * limit;
+
+    const query = {};
+
+    // Role scoping (Goal 1 & Goal 6)
+    if (req.user.role === ROLES.INTERVIEWER) {
+      query.assignedInterviewers = req.user._id;
+    }
+
+    // Exclude archived openings by default unless explicitly requested
+    if (includeArchived !== "true") {
+      const activeOpenings = await JobOpening.find({ isArchived: false })
+        .select("_id")
+        .lean();
+      const activeIds = activeOpenings.map((o) => o._id);
+
+      if (openingId) {
+        if (!mongoose.Types.ObjectId.isValid(openingId)) {
+          return res.status(400).json({ error: "Invalid openingId filter." });
+        }
+        const matchesActive = activeIds.some((id) => id.toString() === openingId);
+        query.openingId = matchesActive ? openingId : { $in: [] };
+      } else {
+        query.openingId = { $in: activeIds };
+      }
+    } else if (openingId) {
+      if (!mongoose.Types.ObjectId.isValid(openingId)) {
+        return res.status(400).json({ error: "Invalid openingId filter." });
+      }
+      query.openingId = openingId;
+    }
+
+    // Stage filter
+    if (stage) {
+      if (!ALL_STAGES.includes(stage)) {
+        return res.status(400).json({ error: `Invalid stage '${stage}'.` });
+      }
+      query.stage = stage;
+    }
+
+    // Source filter
+    if (source) {
+      if (!APPLICATION_SOURCES.includes(source)) {
+        return res.status(400).json({ error: `Invalid source '${source}'.` });
+      }
+      query.source = source;
+    }
+
+    // Text search on candidateName and email
+    const trimmedSearch = String(search).trim();
+    if (trimmedSearch) {
+      const escaped = trimmedSearch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const regex = new RegExp(escaped, "i");
+      query.$or = [{ candidateName: regex }, { email: regex }];
+    }
+
+    // Sorting: appliedDate (createdAt), stage, or lastUpdate (updatedAt)
+    const dir = sortDir === "asc" ? 1 : -1;
+
+    if (sortBy === "stage") {
+      // Custom logical stage order using aggregation
+      const matchStage = { ...query };
+      if (typeof matchStage.openingId === "string") {
+        matchStage.openingId = new mongoose.Types.ObjectId(matchStage.openingId);
+      }
+
+      const stageOrder = [...PIPELINE_STAGES, "Rejected"];
+      const [total, rawItems] = await Promise.all([
+        Application.countDocuments(query),
+        Application.aggregate([
+          { $match: matchStage },
+          {
+            $addFields: {
+              stageRank: { $indexOfArray: [stageOrder, "$stage"] },
+            },
+          },
+          { $sort: { stageRank: dir, createdAt: -1 } },
+          { $skip: skip },
+          { $limit: limit },
+        ]),
+      ]);
+
+      const populatedItems = await Application.populate(rawItems, [
+        { path: "openingId", select: "title department status isArchived" },
+        { path: "assignedInterviewers", select: "name email role" },
+      ]);
+
+      return res.json({
+        items: populatedItems,
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+      });
+    }
+
+    const sortFieldMap = {
+      appliedDate: "createdAt",
+      lastUpdate: "updatedAt",
+    };
+    const mongoSortField = sortFieldMap[sortBy] || "createdAt";
+
+    const [total, items] = await Promise.all([
+      Application.countDocuments(query),
+      Application.find(query)
+        .populate("openingId", "title department status isArchived")
+        .populate("assignedInterviewers", "name email role")
+        .sort({ [mongoSortField]: dir, _id: 1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+    ]);
+
+    res.json({
+      items,
+      total,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    });
+  } catch (err) {
     next(err);
   }
 });
