@@ -301,6 +301,231 @@ router.post(
   }
 );
 
+function escapeCsvCell(value) {
+  if (value === null || value === undefined) return "";
+  const str = String(value);
+  // Prevent CSV formula injection and escape quotes/commas/newlines
+  const sanitized = /^[=+\-@]/.test(str) ? `'${str}` : str;
+  if (/[",\r\n]/.test(sanitized)) {
+    return `"${sanitized.replace(/"/g, '""')}"`;
+  }
+  return sanitized;
+}
+
+// Export snapshot of every open application and its current stage as CSV (Goal 7)
+router.get(
+  "/export.csv",
+  requireAuth,
+  requireRecruiter,
+  async (req, res, next) => {
+    try {
+      const activeOpenings = await JobOpening.find({
+        isArchived: false,
+        status: "Open",
+      })
+        .select("_id")
+        .lean();
+
+      const activeOpeningIds = activeOpenings.map((o) => o._id);
+
+      const openApplications = await Application.find({
+        openingId: { $in: activeOpeningIds },
+        stage: { $nin: ["Hired", "Rejected"] },
+      })
+        .populate("openingId", "title department")
+        .populate("assignedInterviewers", "name")
+        .sort({ createdAt: -1 })
+        .lean();
+
+      const headers = [
+        "Application ID",
+        "Candidate Name",
+        "Email",
+        "Job Opening",
+        "Department",
+        "Current Stage",
+        "Source",
+        "Assigned Interviewers",
+        "Applied Date",
+        "Stage Entered Date",
+        "Days In Current Stage",
+      ];
+
+      const now = Date.now();
+      const rows = openApplications.map((app) => {
+        const interviewers = (app.assignedInterviewers || [])
+          .map((u) => u.name)
+          .join("; ");
+        const daysInStage = Math.floor(
+          (now - new Date(app.stageEnteredAt).getTime()) / (1000 * 60 * 60 * 24)
+        );
+
+        return [
+          app._id.toString(),
+          app.candidateName,
+          app.email,
+          app.openingId?.title || "",
+          app.openingId?.department || "",
+          app.stage,
+          app.source,
+          interviewers,
+          new Date(app.createdAt).toISOString().split("T")[0],
+          new Date(app.stageEnteredAt).toISOString().split("T")[0],
+          daysInStage,
+        ]
+          .map(escapeCsvCell)
+          .join(",");
+      });
+
+      const csvContent = [headers.join(","), ...rows].join("\r\n");
+
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename="pipeline-snapshot-${
+          new Date().toISOString().split("T")[0]
+        }.csv"`
+      );
+      res.status(200).send(csvContent);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// Bulk advance or bulk reject selected applications with per-candidate report (Goal 7)
+router.post("/bulk", requireAuth, requireRecruiter, async (req, res, next) => {
+  try {
+    const action = req.body.action;
+    const rawIds = Array.isArray(req.body.applicationIds)
+      ? req.body.applicationIds
+      : null;
+    const reason = (req.body.reason || "").trim();
+
+    if (!["advance", "reject"].includes(action)) {
+      return res.status(400).json({
+        error: "Invalid action. Allowed values: 'advance' or 'reject'.",
+      });
+    }
+
+    if (!rawIds || rawIds.length === 0) {
+      return res.status(400).json({
+        error: "applicationIds must be a non-empty array.",
+      });
+    }
+
+    const uniqueIds = [
+      ...new Set(rawIds.map((id) => String(id).trim()).filter(Boolean)),
+    ];
+
+    const results = [];
+
+    for (const id of uniqueIds) {
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        results.push({
+          applicationId: id,
+          candidateName: null,
+          status: "refused",
+          reason: "Invalid application ID format.",
+        });
+        continue;
+      }
+
+      const application = await Application.findById(id);
+      if (!application) {
+        results.push({
+          applicationId: id,
+          candidateName: null,
+          status: "refused",
+          reason: "Application not found.",
+        });
+        continue;
+      }
+
+      if (action === "advance") {
+        const outcome = validateAndApplyAdvance(application, null);
+        if (!outcome.ok) {
+          results.push({
+            applicationId: application._id.toString(),
+            candidateName: application.candidateName,
+            currentStage: application.stage,
+            status: "refused",
+            reason: outcome.reason,
+          });
+          continue;
+        }
+
+        await application.save();
+        await recordTimelineEvent({
+          applicationId: application._id,
+          type: "STAGE_CHANGED",
+          fromStage: outcome.fromStage,
+          toStage: outcome.toStage,
+          actorId: req.user._id,
+          comment: `Bulk advance: ${outcome.fromStage} to ${outcome.toStage}.`,
+          createdAt: outcome.createdAt,
+        });
+
+        results.push({
+          applicationId: application._id.toString(),
+          candidateName: application.candidateName,
+          fromStage: outcome.fromStage,
+          toStage: outcome.toStage,
+          status: "succeeded",
+        });
+      } else {
+        const outcome = validateAndApplyReject(application, reason);
+        if (!outcome.ok) {
+          results.push({
+            applicationId: application._id.toString(),
+            candidateName: application.candidateName,
+            currentStage: application.stage,
+            status: "refused",
+            reason: outcome.reason,
+          });
+          continue;
+        }
+
+        await application.save();
+        await recordTimelineEvent({
+          applicationId: application._id,
+          type: "APPLICATION_REJECTED",
+          fromStage: outcome.fromStage,
+          toStage: outcome.toStage,
+          actorId: req.user._id,
+          comment: reason
+            ? `Bulk reject from ${outcome.fromStage}: ${reason}`
+            : `Bulk reject from ${outcome.fromStage}.`,
+          createdAt: outcome.createdAt,
+        });
+
+        results.push({
+          applicationId: application._id.toString(),
+          candidateName: application.candidateName,
+          fromStage: outcome.fromStage,
+          toStage: outcome.toStage,
+          status: "succeeded",
+        });
+      }
+    }
+
+    const succeededCount = results.filter((r) => r.status === "succeeded").length;
+    const refusedCount = results.length - succeededCount;
+
+    res.json({
+      action,
+      summary: {
+        total: results.length,
+        succeeded: succeededCount,
+        refused: refusedCount,
+      },
+      results,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // Get single application (enforces recruiter vs assigned interviewer access)
 router.get(
   "/:id",
