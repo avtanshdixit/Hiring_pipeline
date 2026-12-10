@@ -1,27 +1,70 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import { AuthProvider, useAuth } from "./context/AuthContext";
+import { Layout } from "./components/Layout";
+import { LoginPage } from "./pages/LoginPage";
+import { DashboardPage } from "./pages/DashboardPage";
+import { OpeningsPage } from "./pages/OpeningsPage";
+import { CandidatesPage } from "./pages/CandidatesPage";
+import { ApplicationDetailPage } from "./pages/ApplicationDetailPage";
+import { StalledAlertsPage } from "./pages/StalledAlertsPage";
 
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:5000";
+function AppShell() {
+  const { user, loading } = useAuth();
+  const [activeTab, setActiveTab] = useState("dashboard");
+  const [openingFilterId, setOpeningFilterId] = useState("");
+  const [selectedApplicationId, setSelectedApplicationId] = useState(null);
 
-export default function App() {
-  const [health, setHealth] = useState("Checking backend...");
+  if (loading) {
+    return <div className="full-center">Initializing TalentFlow ATS...</div>;
+  }
 
-  useEffect(() => {
-    fetch(`${API_URL}/api/health`)
-      .then((res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.json();
-      })
-      .then((data) => setHealth(`API ${data.status} | DB: ${data.dbState}`))
-      .catch((err) => setHealth(`Backend unreachable: ${err.message}`));
-  }, []);
+  if (!user) {
+    return <LoginPage />;
+  }
+
+  function handleNavigate(tab) {
+    setSelectedApplicationId(null);
+    if (tab !== "candidates") {
+      setOpeningFilterId("");
+    }
+    setActiveTab(tab);
+  }
+
+  function handleOpenOpeningCandidates(openingId) {
+    setSelectedApplicationId(null);
+    setOpeningFilterId(openingId);
+    setActiveTab("candidates");
+  }
 
   return (
-    <main style={{ fontFamily: "system-ui, sans-serif", padding: "2rem" }}>
-      <h1>Hiring Pipeline</h1>
-      <p>Initialized.</p>
-      <p>
-        <strong>Status:</strong> {health}
-      </p>
-    </main>
+    <Layout activeTab={activeTab} onNavigate={handleNavigate}>
+      {selectedApplicationId ? (
+        <ApplicationDetailPage
+          applicationId={selectedApplicationId}
+          onBack={() => setSelectedApplicationId(null)}
+        />
+      ) : activeTab === "dashboard" ? (
+        <DashboardPage onOpenOpeningCandidates={handleOpenOpeningCandidates} />
+      ) : activeTab === "openings" ? (
+        <OpeningsPage onOpenOpeningCandidates={handleOpenOpeningCandidates} />
+      ) : activeTab === "stalled" ? (
+        <StalledAlertsPage
+          onSelectApplication={(id) => setSelectedApplicationId(id)}
+        />
+      ) : (
+        <CandidatesPage
+          initialOpeningId={openingFilterId}
+          onSelectApplication={(id) => setSelectedApplicationId(id)}
+        />
+      )}
+    </Layout>
+  );
+}
+
+export default function App() {
+  return (
+    <AuthProvider>
+      <AppShell />
+    </AuthProvider>
   );
 }
