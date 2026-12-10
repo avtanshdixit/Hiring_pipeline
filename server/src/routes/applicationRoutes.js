@@ -526,6 +526,84 @@ router.post("/bulk", requireAuth, requireRecruiter, async (req, res, next) => {
   }
 });
 
+const TEN_DAYS_MS = 10 * 24 * 60 * 60 * 1000;
+
+// List applications stalled in their current stage for >10 days and not dismissed for that stage entry (Goal 10)
+router.get("/stalled", requireAuth, async (req, res, next) => {
+  try {
+    const cutoff = new Date(Date.now() - TEN_DAYS_MS);
+
+    const activeOpenings = await JobOpening.find({ isArchived: false })
+      .select("_id")
+      .lean();
+    const activeOpeningIds = activeOpenings.map((o) => o._id);
+
+    const filter = {
+      openingId: { $in: activeOpeningIds },
+      stage: { $nin: ["Hired", "Rejected"] },
+      stageEnteredAt: { $lt: cutoff },
+      $expr: {
+        $ne: ["$dismissedForStageEnteredAt", "$stageEnteredAt"],
+      },
+    };
+
+    if (req.user.role === ROLES.INTERVIEWER) {
+      filter.assignedInterviewers = req.user._id;
+    }
+
+    const stalledApps = await Application.find(filter)
+      .populate("openingId", "title department status")
+      .populate("assignedInterviewers", "name email role")
+      .sort({ stageEnteredAt: 1 })
+      .lean();
+
+    const now = Date.now();
+    const enriched = stalledApps.map((app) => ({
+      ...app,
+      daysInStage: Math.floor(
+        (now - new Date(app.stageEnteredAt).getTime()) / (1000 * 60 * 60 * 24)
+      ),
+    }));
+
+    res.json({
+      count: enriched.length,
+      thresholdDays: 10,
+      applications: enriched,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Dismiss stalled alert for the candidate's current stageEnteredAt (recruiter only; re-triggers if stalled in a future stage)
+router.post(
+  "/:id/dismiss-alert",
+  requireAuth,
+  requireRecruiter,
+  async (req, res, next) => {
+    try {
+      const application = await Application.findById(req.params.id);
+      if (!application) {
+        return res.status(404).json({ error: "Application not found." });
+      }
+
+      application.dismissedForStageEnteredAt = application.stageEnteredAt;
+      await application.save();
+
+      res.json({
+        message: "Stalled alert dismissed for current stage.",
+        applicationId: application._id,
+        dismissedForStageEnteredAt: application.dismissedForStageEnteredAt,
+      });
+    } catch (err) {
+      if (err.name === "CastError") {
+        return res.status(400).json({ error: "Invalid application ID." });
+      }
+      next(err);
+    }
+  }
+);
+
 // Get single application (enforces recruiter vs assigned interviewer access)
 router.get(
   "/:id",
